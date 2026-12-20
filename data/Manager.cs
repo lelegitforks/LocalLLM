@@ -2,6 +2,7 @@
 using System.IO;
 using System.Linq;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Diagnostics;
 using System.Windows.Forms;
 using System.Management;
@@ -22,10 +23,9 @@ class Manager : Form {
  static JavaScriptSerializer json=new JavaScriptSerializer();
  Dictionary<string,Profile> profiles=new Dictionary<string,Profile>(StringComparer.OrdinalIgnoreCase);
  static Regex split=new Regex(@"-(\d{5})-of-(\d{5})\.gguf$",RegexOptions.IgnoreCase);
- TextBox ctx=new TextBox();
- NumericUpDown gpu=new NumericUpDown(), experts=new NumericUpDown();
- TextBox extra=new TextBox();
- Label state,info,detail;
+ TextBox ctx=new TextBox(),extra=new TextBox();
+ Spin gpu=new Spin(),experts=new Spin();
+ Label state,info,api,gpuLabel,expertsLabel,extraLabel;
  System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
  bool busy;
  static string title(string path){return Path.GetFileNameWithoutExtension(split.Replace(path,".gguf"));}
@@ -51,14 +51,30 @@ class Manager : Form {
  class Item { public string key,path,group,name,kind,stamp;public Profile profile; }
  List<Item> all=new List<Item>();
  bool configs,rendering;
- Panel bar=new Panel(),filters=new Panel(),bottom=new Panel(),foot=new Panel();
- Button libraryTab,configTab;
- FlowLayoutPanel chips=new FlowLayoutPanel();
+ Panel bar=new Panel(),filters=new Panel(),content=new Panel(),bottom=new Panel(),foot=new Panel(),head=new Panel();
+ Card gridCard=new Card(),editor=new Card(),logCard=new Card();
+ FlatButton libraryTab,configTab,add,ren,more,save,saveAs,clear;
+ List<FlatButton> chips=new List<FlatButton>(),folded=new List<FlatButton>();
+ List<FlatButton> tools=new List<FlatButton>();
+ List<int> breaks=new List<int>();
+ Frame ctxBox,extraBox;
  DataGridView grid=new DataGridView();
  TextBox search=new TextBox(),events=new TextBox();
- Color bg=Color.FromArgb(49,49,49), dark=Color.FromArgb(32,32,32),ink=Color.FromArgb(239,239,239),accent=Color.FromArgb(142,172,186);
+ Font bold;
+ string headName="",headPath="",running;
+ int hoverRow=-1,fadeRow=-1,light=-1;
+ float hoverT,fadeT,selPos,headT=1,indX,indW;
+ Func<bool> hoverTick,selTick,headTick,barTick,pulseTick;
  Item selected{get{return grid.CurrentRow==null?null:grid.CurrentRow.Tag as Item;}}
  void Run(Action a){try{a();}catch(Exception e){MessageBox.Show(this,e.Message,"LocalLLM");}}
+
+ // 配色：深色 Material 风格，与 v2rayN 暗色主题一致。chrome 与 Windows 深色标题栏同色，内容放在圆角卡片上。
+ static readonly Color chrome=Color.FromArgb(32,32,32),card=Color.FromArgb(40,40,40),cardEdge=Color.FromArgb(51,51,51),
+  field=Color.FromArgb(49,49,49),hoverFill=Color.FromArgb(56,56,56),press=Color.FromArgb(66,66,66),rowHot=Color.FromArgb(47,47,47),
+  line=Color.FromArgb(64,64,64),lineHot=Color.FromArgb(98,98,98),rowLine=Color.FromArgb(52,52,52),menuBg=Color.FromArgb(43,43,43),
+  ink=Color.FromArgb(232,232,232),sub=Color.FromArgb(158,158,158),faint=Color.FromArgb(112,112,112),
+  accent=Color.FromArgb(142,172,186),accentHot=Color.FromArgb(168,196,208),accentInk=Color.FromArgb(20,28,32),select=Color.FromArgb(54,65,71),
+  green=Color.FromArgb(108,199,138),amber=Color.FromArgb(226,180,102),danger=Color.FromArgb(240,140,128);
 
  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetProcessDPIAware();
  [System.Runtime.InteropServices.DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int val,int size);
@@ -66,174 +82,503 @@ class Manager : Form {
  [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string s);
  static float scale=1;
  static int S(int x){return (int)Math.Round(x*scale);}
- static void TitleBar(Form f){int yes=1,shade=0x202020;DwmSetWindowAttribute(f.Handle,20,ref yes,4);DwmSetWindowAttribute(f.Handle,35,ref shade,4);}
+ static void TitleBar(Form f){int yes=1,shade=0x202020,round=2;DwmSetWindowAttribute(f.Handle,20,ref yes,4);DwmSetWindowAttribute(f.Handle,35,ref shade,4);DwmSetWindowAttribute(f.Handle,33,ref round,4);}
  static void Theme(Control c){c.HandleCreated+=delegate{SetWindowTheme(c.Handle,"DarkMode_Explorer",null);};if(c.IsHandleCreated)SetWindowTheme(c.Handle,"DarkMode_Explorer",null);}
+ static Font glyphs,bigGlyph;
+ static Font Glyphs{get{if(glyphs==null)glyphs=new Font("Segoe MDL2 Assets",10.5f);return glyphs;}}
+ const TextFormatFlags Flat=TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix|TextFormatFlags.EndEllipsis;
+
+ // 动画：一个共享的 60fps 时钟驱动所有过渡，任务返回 false 时移除，全部结束后时钟停止。
+ static System.Windows.Forms.Timer clock;
+ static List<Func<bool>> jobs=new List<Func<bool>>();
+ static void Animate(Func<bool> job){
+  if(!jobs.Contains(job))jobs.Add(job);
+  if(clock==null){
+   clock=new System.Windows.Forms.Timer{Interval=15};
+   clock.Tick+=delegate{
+    foreach(var j in jobs.ToArray()){bool more;try{more=j();}catch(ObjectDisposedException){more=false;}if(!more)jobs.Remove(j);}
+    if(jobs.Count==0)clock.Stop();
+   };
+  }
+  if(!clock.Enabled)clock.Start();
+ }
+ static float Ease(float now,float target){float d=target-now;return Math.Abs(d)<0.02f?target:now+d*0.3f;}
+ static float Glide(float now,float target){float d=target-now;return Math.Abs(d)<0.5f?target:now+d*0.3f;}
+ static Color Mix(Color a,Color b,float t){
+  t=Math.Max(0,Math.Min(1,t));
+  return Color.FromArgb((int)(a.R+(b.R-a.R)*t),(int)(a.G+(b.G-a.G)*t),(int)(a.B+(b.B-a.B)*t));
+ }
+ static GraphicsPath Round(RectangleF r,float d){
+  var p=new GraphicsPath();d=Math.Min(d,Math.Min(r.Width,r.Height));
+  if(d<1){p.AddRectangle(r);return p;}
+  p.AddArc(r.X,r.Y,d,d,180,90);p.AddArc(r.Right-d,r.Y,d,d,270,90);p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);p.AddArc(r.X,r.Bottom-d,d,d,90,90);p.CloseFigure();return p;
+ }
+ // d 是圆角直径
+ static void Shape(Graphics g,RectangleF r,float d,Color fill,Color edge){
+  if(r.Width<=0||r.Height<=0)return;
+  var mode=g.SmoothingMode;g.SmoothingMode=SmoothingMode.AntiAlias;
+  using(var p=Round(r,d)){
+   if(fill!=Color.Empty)using(var b=new SolidBrush(fill))g.FillPath(b,p);
+   if(edge!=Color.Empty)using(var pen=new Pen(edge))g.DrawPath(pen,p);
+  }
+  g.SmoothingMode=mode;
+ }
+ static void Chevron(Graphics g,int cx,int cy,bool up,Color c){
+  var mode=g.SmoothingMode;g.SmoothingMode=SmoothingMode.AntiAlias;
+  float w=S(4),h=S(2)*(up?-1:1);
+  using(var pen=new Pen(c,Math.Max(1.2f,scale*1.3f)){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})g.DrawLines(pen,new[]{new PointF(cx-w,cy-h),new PointF(cx,cy+h),new PointF(cx+w,cy-h)});
+  g.SmoothingMode=mode;
+ }
+ static void Dot(Graphics g,float cx,float cy,Color c,Color back,bool pulse){
+  var mode=g.SmoothingMode;g.SmoothingMode=SmoothingMode.AntiAlias;
+  if(pulse){
+   float p=(Environment.TickCount%1400)/1400f,r=S(4)+S(6)*p;
+   using(var b=new SolidBrush(Mix(back,c,(1-p)*0.55f)))g.FillEllipse(b,cx-r,cy-r,r*2,r*2);
+  }else using(var b=new SolidBrush(Mix(back,c,0.22f)))g.FillEllipse(b,cx-S(7),cy-S(7),S(14),S(14));
+  using(var b=new SolidBrush(c))g.FillEllipse(b,cx-S(4),cy-S(4),S(8),S(8));
+  g.SmoothingMode=mode;
+ }
+
+ // 圆角卡片
+ class Card:Panel{
+  public Card(){DoubleBuffered=true;ResizeRedraw=true;BackColor=card;}
+  protected override void OnPaintBackground(PaintEventArgs e){
+   e.Graphics.Clear(Parent==null?chrome:Parent.BackColor);
+   Shape(e.Graphics,new RectangleF(0.5f,0.5f,Width-1,Height-1),S(16),card,cardEdge);
+  }
+ }
+
+ // 按钮：0 工具栏，1 描边，2 主按钮，3 分组标签，4 视图切换。悬停和选中状态带渐变。
  class FlatButton:Button{
   public int mode;
-  public string icon="";
+  public string icon="",badge="";
+  public bool on,caret;
   bool hover,down;
-  protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
-  protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=down=false;Invalidate();}
+  float hot,sel;
+  Func<bool> tick;
+  public FlatButton(){FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;Cursor=Cursors.Hand;SetStyle(ControlStyles.OptimizedDoubleBuffer|ControlStyles.AllPaintingInWmPaint|ControlStyles.UserPaint,true);tick=Tick;}
+  bool Tick(){
+   if(IsDisposed)return false;
+   float h=hover?1:0,s=on?1:0;hot=Ease(hot,h);sel=Ease(sel,s);Invalidate();
+   return hot!=h||sel!=s;
+  }
+  public void Snap(){sel=on?1:0;Invalidate();}
+  protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Animate(tick);}
+  protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=down=false;Animate(tick);}
   protected override void OnMouseDown(MouseEventArgs e){base.OnMouseDown(e);down=true;Invalidate();}
   protected override void OnMouseUp(MouseEventArgs e){base.OnMouseUp(e);down=false;Invalidate();}
+  protected override void OnGotFocus(EventArgs e){base.OnGotFocus(e);Invalidate();}
+  protected override void OnLostFocus(EventArgs e){base.OnLostFocus(e);Invalidate();}
+  int Measure(string s){return s.Length==0?0:TextRenderer.MeasureText(s,Font,new Size(4000,100),Flat).Width;}
+  int Content(){
+   int w=Measure(Text);
+   if(icon.Length>0)w+=S(16)+(Text.Length>0?S(7):0);
+   if(badge.Length>0)w+=S(6)+Measure(badge);
+   if(caret)w+=S(14);
+   return w;
+  }
+  public int Need(){return Content()+(mode==3?S(26):mode==0||mode==4?S(24):S(30));}
   protected override void OnPaint(PaintEventArgs e){
-   var g=e.Graphics;g.Clear(Parent.BackColor);g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-   var fill=down?ControlPaint.Dark(BackColor,0.06f):hover?ControlPaint.Light(BackColor,0.13f):BackColor;
-   int w=Width-2,h=Height-2,r=mode==1?h:Math.Min(S(9),h);
-   using(var path=new System.Drawing.Drawing2D.GraphicsPath()){
-    path.AddArc(1,1,r,r,180,90);path.AddArc(w-r+1,1,r,r,270,90);path.AddArc(w-r+1,h-r+1,r,r,0,90);path.AddArc(1,h-r+1,r,r,90,90);path.CloseFigure();
-    using(var b=new SolidBrush(fill))g.FillPath(b,path);
-    if(mode==1||Focused&&ShowFocusCues)using(var pen=new Pen(Focused&&ShowFocusCues?Color.LightBlue:Color.FromArgb(78,82,85)))g.DrawPath(pen,path);
+   if(sel!=(on?1:0)||hot!=(hover?1:0))Animate(tick);
+   var g=e.Graphics;var under=Parent.BackColor;g.Clear(under);
+   Color fill=Color.Empty,edge=Color.Empty,fore=ink,mark=ink;
+   int top=0,h=Height;float d=S(12);
+   if(mode==0||mode==4){
+    h=Math.Min(Height,S(32));top=(Height-h)/2;
+    if(hot>0)fill=Mix(under,hoverFill,hot);if(down)fill=press;
+    if(mode==4)fore=mark=Mix(Mix(sub,ink,hot),accent,sel);
+   }else if(mode==1){
+    edge=Mix(line,lineHot,hot);fill=Mix(under,hoverFill,hot);if(down)fill=press;
+   }else if(mode==2){
+    fill=Mix(accent,accentHot,hot);if(down)fill=Mix(accent,accentInk,0.12f);fore=mark=accentInk;
+   }else{
+    d=Height;
+    fill=Mix(Mix(under,hoverFill,hot),select,sel);edge=Mix(Mix(line,lineHot,hot),accent,sel);fore=mark=Mix(ink,accent,sel);
+    if(down)fill=Mix(fill,press,0.6f);
    }
-   var fmt=TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix;
-   int dx=0;
+   if(!Enabled)fore=mark=faint;
+   if(fill!=Color.Empty||edge!=Color.Empty)Shape(g,new RectangleF(0.5f,top+0.5f,Width-1,h-1),d,fill,edge);
+   if(Focused&&ShowFocusCues)Shape(g,new RectangleF(1.5f,top+1.5f,Width-3,h-3),d,Color.Empty,accent);
+   int x=(Width-Content())/2;
    if(icon.Length>0){
-    int left=(Width-TextRenderer.MeasureText(g,Text,Font,new Size(1000,100),fmt).Width-S(22))/2;
-    using(var ft=new Font("Segoe MDL2 Assets",9.4f))TextRenderer.DrawText(g,icon,ft,new Rectangle(left,0,S(17),Height),ForeColor,fmt);
-    dx=S(22);
+    TextRenderer.DrawText(g,icon,Glyphs,new Rectangle(x,top,S(16),h),mark,Flat|TextFormatFlags.HorizontalCenter);
+    x+=S(16)+(Text.Length>0?S(7):0);
    }
-   TextRenderer.DrawText(g,Text,Font,new Rectangle(dx,0,Width-dx,Height),ForeColor,fmt);
-   if(mode==2&&ForeColor.B>ForeColor.R+20)using(var pen=new Pen(ForeColor,S(2)))g.DrawLine(pen,S(9),Height-2,Width-S(9),Height-2);
+   int tw=Measure(Text);
+   TextRenderer.DrawText(g,Text,Font,new Rectangle(x,top,Math.Max(0,Width-x),h),fore,Flat&~TextFormatFlags.EndEllipsis);x+=tw;
+   if(badge.Length>0){int bw=Measure(badge);TextRenderer.DrawText(g,badge,Font,new Rectangle(x+S(6),top,Math.Max(0,Width-x-S(6)),h),Mix(faint,accent,sel),Flat&~TextFormatFlags.EndEllipsis);x+=S(6)+bw;}
+   if(caret)Chevron(g,x+S(9),top+h/2,false,mark);
   }
  }
- Button Tool(string title,string icon,int x,int width,Action a){
-  var b=(FlatButton)B(bar,title,x,9,width,a);b.mode=2;b.icon=icon;b.Height=S(32);return b;
+
+ // 输入框外框：0 文本，1 下拉，2 数字，3 搜索。聚焦时边框渐变为强调色，底部下划线从中间展开。
+ class Frame:Panel{
+  public Control inner;
+  public int glyph;
+  public Action drop;
+  bool hot;int part;float hotT,focT;
+  Func<bool> tick;
+  public Frame(){DoubleBuffered=true;ResizeRedraw=true;BackColor=field;tick=Tick;}
+  bool HasFocus{get{return inner!=null&&inner.ContainsFocus;}}
+  bool Tick(){
+   if(IsDisposed)return false;
+   float h=hot?1:0,f=HasFocus?1:0;hotT=Ease(hotT,h);focT=Ease(focT,f);Invalidate();
+   return hotT!=h||focT!=f;
+  }
+  public void Hold(Control c){
+   inner=c;c.BackColor=field;c.ForeColor=ink;Controls.Add(c);
+   c.Enter+=delegate{Animate(tick);};c.Leave+=delegate{Animate(tick);};
+   c.MouseEnter+=delegate{hot=true;Animate(tick);};c.MouseLeave+=delegate{hot=false;Animate(tick);};
+   Theme(c);PerformLayout();
+  }
+  int Side{get{return glyph==1||glyph==2?S(26):0;}}
+  protected override void OnLayout(LayoutEventArgs e){
+   base.OnLayout(e);if(inner==null)return;
+   int left=glyph==3?S(32):S(11);var t=inner as TextBox;
+   if(t!=null&&t.Multiline)inner.SetBounds(left,S(7),Width-left-S(4),Height-S(14));
+   else inner.SetBounds(left,(Height-inner.Height)/2,Width-left-Side-S(8),inner.Height);
+  }
+  int Part(Point p){if(Side==0||p.X<Width-Side)return 0;return glyph==1||p.Y<Height/2?1:2;}
+  protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hot=true;Animate(tick);}
+  protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hot=false;part=0;Animate(tick);}
+  protected override void OnMouseMove(MouseEventArgs e){base.OnMouseMove(e);int p=Part(e.Location);if(p!=part){part=p;Cursor=p>0?Cursors.Hand:Cursors.IBeam;Invalidate();}}
+  protected override void OnMouseDown(MouseEventArgs e){
+   base.OnMouseDown(e);if(e.Button!=MouseButtons.Left||inner==null)return;
+   int p=Part(e.Location);inner.Focus();
+   if(p>0&&glyph==1&&drop!=null)drop();
+   if(p>0&&glyph==2)((Spin)this).Step(p==1?1:-1);
+  }
+  protected override void OnMouseWheel(MouseEventArgs e){base.OnMouseWheel(e);if(glyph==2)((Spin)this).Step(e.Delta>0?1:-1);}
+  protected override void OnPaint(PaintEventArgs e){
+   var g=e.Graphics;g.Clear(Parent.BackColor);
+   Shape(g,new RectangleF(0.5f,0.5f,Width-1,Height-1),S(12),Mix(field,Color.FromArgb(53,53,53),hotT),Mix(Mix(line,lineHot,hotT),accent,focT));
+   if(focT>0){float w=(Width-S(12))*focT;Shape(g,new RectangleF((Width-w)/2,Height-S(3),w,S(2)),S(2),accent,Color.Empty);}
+   int x=Width-Side;
+   if(glyph==3)TextRenderer.DrawText(g,"\uE721",Glyphs,new Rectangle(S(10),0,S(16),Height),Mix(sub,accent,focT),Flat|TextFormatFlags.HorizontalCenter);
+   if(Side>0)using(var pen=new Pen(line))g.DrawLine(pen,x,S(7),x,Height-S(8));
+   if(glyph==1){
+    if(part==1)Shape(g,new RectangleF(x+S(3),S(4),Side-S(7),Height-S(9)),S(8),hoverFill,Color.Empty);
+    Chevron(g,x+Side/2,Height/2,false,part==1?accent:sub);
+   }
+   if(glyph==2){
+    if(part>0)Shape(g,new RectangleF(x+S(3),part==1?S(4):Height/2,Side-S(7),Height/2-S(5)),S(8),hoverFill,Color.Empty);
+    Chevron(g,x+Side/2,Height/2-S(5),true,part==1?accent:sub);
+    Chevron(g,x+Side/2,Height/2+S(5),false,part==2?accent:sub);
+   }
+  }
  }
+ class Spin:Frame{
+  public TextBox box=new TextBox{BorderStyle=BorderStyle.None,MaxLength=3};
+  int value;
+  public Spin(){
+   glyph=2;Hold(box);
+   box.KeyDown+=(o,e)=>{if(e.KeyCode==Keys.Up||e.KeyCode==Keys.Down){Step(e.KeyCode==Keys.Up?1:-1);e.SuppressKeyPress=true;}};
+   box.KeyPress+=(o,e)=>{if(!char.IsDigit(e.KeyChar)&&!char.IsControl(e.KeyChar))e.Handled=true;};
+   box.MouseWheel+=(o,e)=>Step(e.Delta>0?1:-1);
+   box.Leave+=delegate{Commit();};
+  }
+  void Commit(){int n;if(int.TryParse(box.Text.Trim(),out n))value=Math.Max(0,Math.Min(999,n));if(box.Text!=value.ToString())box.Text=value.ToString();}
+  public void Step(int d){Commit();Value=Math.Max(0,Math.Min(999,value+d));box.SelectAll();}
+  public decimal Value{get{Commit();return value;}set{this.value=(int)value;box.Text=this.value.ToString();}}
+ }
+ static bool roundMenus;
  class DarkRenderer:ToolStripProfessionalRenderer {
+  protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e){using(var b=new SolidBrush(menuBg))e.Graphics.FillRectangle(b,e.AffectedBounds);}
+  protected override void OnRenderImageMargin(ToolStripRenderEventArgs e){}
   protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e){
-   using(var b=new SolidBrush(e.Item.Selected?Color.FromArgb(67,85,94):Color.FromArgb(49,49,49)))e.Graphics.FillRectangle(b,new Rectangle(Point.Empty,e.Item.Size));
+   if(e.Item.Selected&&e.Item.Enabled)Shape(e.Graphics,new RectangleF(S(5),0.5f,e.Item.Width-S(10),e.Item.Height-1),S(10),select,Color.Empty);
   }
-  protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e){e.TextColor=!e.Item.Enabled?Color.Gray:e.Text.StartsWith("删除")?Color.LightSalmon:Color.WhiteSmoke;base.OnRenderItemText(e);}
-  protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e){e.Graphics.DrawRectangle(Pens.DimGray,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);}
+  protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e){}
+  protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e){
+   bool hint=e.Text!=e.Item.Text;var item=e.Item as ToolStripMenuItem;
+   e.TextColor=!e.Item.Enabled?faint:hint?sub:e.Text.StartsWith("删除")?danger:item!=null&&item.Checked?accent:ink;base.OnRenderItemText(e);
+  }
+  protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e){
+   using(var pen=new Pen(line))e.Graphics.DrawLine(pen,S(12),e.Item.Height/2,e.Item.Width-S(12),e.Item.Height/2);
+  }
+  protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e){if(!roundMenus)using(var pen=new Pen(line))e.Graphics.DrawRectangle(pen,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);}
  }
- void Field(Control c,int x,int y,int w,int h,bool grow=false){
-  var box=At(bottom,new Panel{BackColor=Color.FromArgb(41,41,41)},x,y,w,h);
-  if(grow)box.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top;
-  c.BackColor=box.BackColor;c.ForeColor=ink;
-  At(box,c,7,3,w-14,h-6);c.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top;
-  box.Paint+=(o,e)=>{using(var pen=new Pen(c.ContainsFocus?accent:Color.FromArgb(91,91,91)))e.Graphics.DrawLine(pen,0,box.Height-1,box.Width,box.Height-1);};
-  c.Enter+=delegate{box.Invalidate();};c.Leave+=delegate{box.Invalidate();};Theme(c);
-  if(c is NumericUpDown){
-   c.Top=S(5);
-   foreach(Control part in c.Controls)if(!(part is TextBox)){
-    part.Paint+=(o,e)=>{
-     var btn=(Control)o;var g=e.Graphics;g.Clear(box.BackColor);int cx=btn.Width/2,cy=btn.Height/2;
-     using(var pen=new Pen(accent,1.5f)){
-      g.DrawLines(pen,new[]{new Point(cx-3,cy-3),new Point(cx,cy-6),new Point(cx+3,cy-3)});
-      g.DrawLines(pen,new[]{new Point(cx-3,cy+3),new Point(cx,cy+6),new Point(cx+3,cy+3)});
-     }
-    };
-   }
-  }
+ // Windows 11 上菜单使用系统圆角和阴影；Windows 10 上调用失败，保留方角描边。
+ ContextMenuStrip Popup(){
+  var m=new ContextMenuStrip{ShowImageMargin=false,Renderer=new DarkRenderer(),BackColor=menuBg,ForeColor=ink,Font=Font,Padding=new Padding(0,S(5),0,S(5))};
+  m.HandleCreated+=delegate{int round=3,edge=0x404040;if(DwmSetWindowAttribute(m.Handle,33,ref round,4)==0){roundMenus=true;DwmSetWindowAttribute(m.Handle,34,ref edge,4);}};
+  return m;
+ }
+ ToolStripMenuItem Entry(ToolStrip menu,string text,Action a){
+  var item=new ToolStripMenuItem(text,null,(s,v)=>Run(a)){Padding=new Padding(S(10),S(5),S(10),S(5))};
+  menu.Items.Add(item);return item;
  }
  T At<T>(Control parent,T control,int x,int y,int w,int h) where T:Control{
   control.SetBounds(S(x),S(y),S(w),S(h));parent.Controls.Add(control);return control;
  }
  Label Caption(Control parent,string text,int x,int y,int w){
-  return At(parent,new Label{Text=text,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,ForeColor=ink},x,y,w,28);
+  return At(parent,new Label{Text=text,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,ForeColor=sub},x,y,w,28);
  }
- Button B(Control parent,string text,int x,int y,int w,Action action,bool lit=false){
-  var b=At(parent,new FlatButton{Text=text,Cursor=Cursors.Hand,FlatStyle=FlatStyle.Flat,BackColor=lit?accent:parent.BackColor,ForeColor=lit?dark:ink},x,y,w,34);
-  b.FlatAppearance.BorderSize=0;b.FlatAppearance.MouseOverBackColor=lit?Color.LightBlue:Color.FromArgb(66,78,85);
-  b.Click+=delegate{Run(action);};return b;
+ Frame Field(Control parent,TextBox c,int x,int y,int w,int h,int glyph=0){
+  c.BorderStyle=BorderStyle.None;
+  var f=new Frame{glyph=glyph};f.Hold(c);return At(parent,f,x,y,w,h);
  }
- void Style(Control c){c.BackColor=Color.FromArgb(60,63,67);c.ForeColor=ink;}
+ FlatButton Btn(Control parent,string text,string icon,int mode,Action a){
+  var b=new FlatButton{Text=text,icon=icon,mode=mode,Font=Font,ForeColor=ink};
+  if(a!=null)b.Click+=delegate{Run(a);};
+  parent.Controls.Add(b);return b;
+ }
+ FlatButton Tool(string text,string icon,Action a){var b=Btn(bar,text,icon,0,a);tools.Add(b);return b;}
+ void Gap(){tools.Add(null);}
+ void LayoutBar(){
+  int x=S(8);breaks.Clear();
+  foreach(var b in tools){
+   if(b==null){breaks.Add(x+S(5));x+=S(11);continue;}
+   b.SetBounds(x,0,b.Need(),bar.Height-S(4));x+=b.Width+S(1);
+  }
+  bar.Invalidate();
+ }
+ // 视图切换下方的指示条滑动到当前视图
+ void Indicator(bool snap){
+  if(snap){var t=configs?configTab:libraryTab;indX=t.Left+S(14);indW=t.Width-S(28);bar.Invalidate();}
+  else Animate(barTick);
+ }
  void Note(string s){events.AppendText(DateTime.Now.ToString("HH:mm:ss")+"    "+s+Environment.NewLine);}
  Manager(){
-  Text="LocalLLM   /   本地模型管理";StartPosition=FormStartPosition.CenterScreen;
+  Text="LocalLLM  ·  本地模型管理";StartPosition=FormStartPosition.CenterScreen;
   AutoScaleMode=AutoScaleMode.None;HandleCreated+=delegate{TitleBar(this);};
-  ClientSize=new Size(S(1016),S(686));MinimumSize=new Size(S(930),S(530));BackColor=bg;ForeColor=ink;
-  Font=new Font("Microsoft YaHei UI",9);KeyPreview=true;
-  grid.Dock=DockStyle.Fill;Controls.Add(grid);
+  ClientSize=new Size(S(1060),S(740));MinimumSize=new Size(S(960),S(600));BackColor=chrome;ForeColor=ink;
+  Font=new Font("Microsoft YaHei UI",9);bold=new Font(Font,FontStyle.Bold);KeyPreview=true;DoubleBuffered=true;
+  content.Dock=DockStyle.Fill;Controls.Add(content);
   foreach(var panel in new[]{filters,bar,bottom,foot}){panel.Dock=(panel==bottom||panel==foot)?DockStyle.Bottom:DockStyle.Top;Controls.Add(panel);}
-  bar.Height=S(50);filters.Height=S(48);bottom.Height=S(210);foot.Height=S(32);
-  foot.BackColor=Color.FromArgb(40,40,40);bar.BackColor=dark;filters.BackColor=bottom.BackColor=bg;
-  libraryTab=Tool("模型库","\uE8F1",9,90,()=>Switch(false));
-  configTab=Tool("配置库","\uE8FD",103,90,()=>Switch(true));
-  Tool("刷新","\uE72C",199,76,()=>{Reload();Note("已刷新模型和配置");});
-  Tool("启动 / 应用","\uE768",282,113,()=>{Require();Apply();});
-  Tool("停止","\uE71A",400,74,Stop);
-  Tool("打开聊天","\uE8F2",479,96,()=>{if(Instance()==null)throw new Exception("请先启动模型");Process.Start(Url);});
-  Tool("模型目录","\uE8B7",592,99,()=>Process.Start(Library));
-  Tool("配置目录","\uE713",697,99,()=>Process.Start(Backups));
-  Tool("日志目录","\uE9D5",802,99,()=>Process.Start(Logs));
-  bar.Paint+=(o,e)=>{using(var pen=new Pen(Color.FromArgb(58,58,58)))foreach(int x in new[]{101,196,279,398,476,583,694,799})e.Graphics.DrawLine(pen,S(x),S(13),S(x),S(37));};
-  At(filters,chips,6,3,370,44);chips.WrapContents=false;chips.AutoScroll=true;
-  var add=(FlatButton)B(filters,"新建配置",385,9,106,NewPreset,true);add.icon="\uE710";add.Height=S(30);add.mode=1;
-  var ren=(FlatButton)B(filters,"重命名",497,9,91,RenameItem);ren.icon="\uE70F";ren.Height=S(30);ren.mode=1;
-  At(filters,search,616,15,383,26);search.BackColor=bg;search.ForeColor=ink;search.BorderStyle=BorderStyle.None;search.Anchor=AnchorStyles.Left|AnchorStyles.Top|AnchorStyles.Right;
+  bar.Height=S(48);filters.Height=S(48);bottom.Height=S(270);foot.Height=S(30);
+  foreach(var panel in new[]{bar,filters,content,bottom,foot})panel.BackColor=chrome;
+  content.Padding=new Padding(S(12),S(2),S(12),0);
+  gridCard.Dock=DockStyle.Fill;gridCard.Padding=new Padding(S(6),S(6),S(6),S(8));content.Controls.Add(gridCard);
+  grid.Dock=DockStyle.Fill;gridCard.Controls.Add(grid);
+  bottom.Controls.Add(editor);bottom.Controls.Add(logCard);
+
+  // 工具栏：视图 | 刷新 | 服务 | 目录
+  libraryTab=Tool("模型库","\uE8F1",()=>Switch(false));libraryTab.mode=4;
+  configTab=Tool("配置库","\uE8FD",()=>Switch(true));configTab.mode=4;
+  Gap();Tool("刷新","\uE72C",()=>{Reload();Note("已刷新模型和配置");});
+  Gap();Tool("启动 / 应用","\uE768",()=>{Require();Apply();});
+  Tool("停止","\uE71A",Stop);
+  Tool("打开聊天","\uE8F2",()=>{if(Instance()==null)throw new Exception("请先启动模型");Process.Start(Url);});
+  Gap();
+  var folders=Popup();
+  Entry(folders,"模型目录",()=>Process.Start(Library));
+  Entry(folders,"配置目录",()=>Process.Start(Backups));
+  Entry(folders,"日志目录",()=>Process.Start(Logs));
+  FlatButton open=null;open=Tool("打开目录","\uE8B7",()=>folders.Show(open,new Point(0,open.Height)));open.caret=true;
+  open.Disposed+=delegate{folders.Dispose();};
+  LayoutBar();Indicator(true);
+  barTick=()=>{
+   var t=configs?configTab:libraryTab;float x=t.Left+S(14),w=t.Width-S(28);
+   indX=Glide(indX,x);indW=Glide(indW,w);bar.Invalidate();return indX!=x||indW!=w;
+  };
+  bar.Paint+=(o,e)=>{
+   using(var pen=new Pen(line))foreach(int x in breaks)e.Graphics.DrawLine(pen,x,S(16),x,bar.Height-S(20));
+   Shape(e.Graphics,new RectangleF(indX,bar.Height-S(5),indW,S(3)),S(3),accent,Color.Empty);
+  };
+
+  // 分组标签、配置按钮与筛选
+  add=Btn(filters,"新建配置","\uE710",2,NewPreset);
+  ren=Btn(filters,"重命名","\uE70F",1,RenameItem);
+  more=Btn(filters,"更多","",3,null);more.caret=true;
+  var hidden=Popup();more.Disposed+=delegate{hidden.Dispose();};
+  more.Click+=delegate{
+   while(hidden.Items.Count>0)hidden.Items[0].Dispose();
+   foreach(var c in folded){string g=c.Text;var item=Entry(hidden,g,()=>{group=g;Groups();DrawRows();});item.ShortcutKeyDisplayString=c.badge;item.Checked=g==group;}
+   hidden.Show(more,new Point(0,more.Height+S(4)));
+  };
+  Field(filters,search,0,10,250,30,3);
   SendMessage(search.Handle,0x1501,(IntPtr)1,"筛选模型或配置…");
-  filters.Paint+=(o,e)=>{using(var pen=new Pen(search.Focused?accent:Color.FromArgb(125,125,125)))e.Graphics.DrawLine(pen,search.Left,S(38),search.Right,S(38));};
-  search.Enter+=delegate{filters.Invalidate();};search.Leave+=delegate{filters.Invalidate();};
-  Theme(grid);
+  filters.Resize+=delegate{LayoutFilters();};
   search.TextChanged+=delegate{DrawRows();};
+
+  // 列表：圆角行，选中高亮在行间滑动，悬停渐显
+  Theme(grid);
+  typeof(Control).GetProperty("DoubleBuffered",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance).SetValue(grid,true,null);
   grid.ReadOnly=true;grid.AllowUserToAddRows=false;grid.AllowUserToDeleteRows=false;grid.AllowUserToResizeRows=false;
   grid.SelectionMode=DataGridViewSelectionMode.FullRowSelect;grid.MultiSelect=false;grid.RowHeadersVisible=false;
-  grid.BorderStyle=BorderStyle.None;grid.BackgroundColor=bg;grid.GridColor=Color.FromArgb(71,71,71);
-  grid.EnableHeadersVisualStyles=false;grid.ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.Single;grid.ColumnHeadersHeight=S(36);grid.RowTemplate.Height=S(21);
-  grid.ColumnHeadersDefaultCellStyle=new DataGridViewCellStyle{BackColor=Color.FromArgb(50,50,50),ForeColor=ink,SelectionBackColor=bg,Padding=new Padding(6,0,0,0)};
-  grid.DefaultCellStyle=new DataGridViewCellStyle{BackColor=dark,ForeColor=ink,SelectionBackColor=accent,SelectionForeColor=Color.Black,Padding=new Padding(6,0,0,0)};
-  grid.AlternatingRowsDefaultCellStyle.BackColor=Color.FromArgb(42,42,42);
-  grid.SelectionChanged+=delegate{if(!rendering)SelectRow();};
+  grid.BorderStyle=BorderStyle.None;grid.BackgroundColor=card;grid.GridColor=card;grid.CellBorderStyle=DataGridViewCellBorderStyle.None;
+  grid.EnableHeadersVisualStyles=false;grid.ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.None;
+  grid.ColumnHeadersHeightSizeMode=DataGridViewColumnHeadersHeightSizeMode.DisableResizing;grid.ColumnHeadersHeight=S(36);grid.RowTemplate.Height=S(34);
+  grid.ColumnHeadersDefaultCellStyle=new DataGridViewCellStyle{BackColor=card,ForeColor=sub,SelectionBackColor=card,SelectionForeColor=sub};
+  grid.DefaultCellStyle=new DataGridViewCellStyle{BackColor=card,ForeColor=ink,SelectionBackColor=select,SelectionForeColor=ink};
+  grid.CellPainting+=PaintCell;
+  grid.Paint+=(o,e)=>{
+   if(grid.Rows.Count>0)return;
+   string empty=search.Text.Trim().Length>0||group!="全部"?"没有符合条件的记录":configs?"这个模型还没有配置":"模型库中没有 GGUF 模型";
+   var r=new Rectangle(0,grid.ColumnHeadersHeight,grid.Width,grid.Height-grid.ColumnHeadersHeight);
+   if(bigGlyph==null)bigGlyph=new Font(Glyphs.FontFamily,22f);
+   TextRenderer.DrawText(e.Graphics,"\uE721",bigGlyph,new Rectangle(r.X,r.Y,r.Width,r.Height/2+S(6)),Mix(card,faint,0.7f),TextFormatFlags.HorizontalCenter|TextFormatFlags.Bottom|TextFormatFlags.SingleLine);
+   TextRenderer.DrawText(e.Graphics,empty,Font,new Rectangle(r.X,r.Y+r.Height/2+S(14),r.Width,S(24)),faint,Flat|TextFormatFlags.HorizontalCenter);
+  };
+  hoverTick=()=>{
+   hoverT=Ease(hoverT,1);fadeT=Ease(fadeT,0);
+   foreach(int r in new[]{hoverRow,fadeRow})if(r>=0&&r<grid.Rows.Count)grid.InvalidateRow(r);
+   if(fadeT==0)fadeRow=-1;
+   return hoverT<1||fadeRow>=0;
+  };
+  selTick=()=>{
+   float target=grid.CurrentRow==null?0:grid.CurrentRow.Index;
+   selPos=Glide(selPos*grid.RowTemplate.Height,target*grid.RowTemplate.Height)/grid.RowTemplate.Height;
+   grid.Invalidate();return selPos!=target;
+  };
+  grid.CellMouseEnter+=(o,e)=>Hover(e.RowIndex);
+  grid.MouseLeave+=delegate{Hover(-1);};
+  grid.Scroll+=delegate{selPos=grid.CurrentRow==null?0:grid.CurrentRow.Index;grid.Invalidate();};
+  grid.SelectionChanged+=delegate{if(!rendering){SelectRow();Animate(selTick);}};
   grid.CellDoubleClick+=(o,e)=>{if(e.RowIndex>=0)Run(()=>{if(!configs)Switch(true);else RenameItem();});};
-  var menu=new ContextMenuStrip{ShowImageMargin=false,Renderer=new DarkRenderer(),BackColor=bg,ForeColor=ink,Font=Font};
+  var menu=Popup();
   grid.MouseUp+=(o,e)=>{
    if(e.Button!=MouseButtons.Right)return;
    var hit=grid.HitTest(e.X,e.Y);
    while(menu.Items.Count>0)menu.Items[0].Dispose();
    if(hit.Type==DataGridViewHitTestType.Cell){
     if(grid.CurrentRow==null||grid.CurrentRow.Index!=hit.RowIndex)grid.CurrentCell=grid.Rows[hit.RowIndex].Cells[hit.ColumnIndex];
-    menu.Items.Add("重命名   F2",null,(s,v)=>Run(RenameItem));
-    menu.Items.Add("另存为新配置",null,(s,v)=>Run(NewPreset));
+    Entry(menu,"重命名",RenameItem).ShortcutKeyDisplayString="F2";
+    Entry(menu,"另存为新配置",NewPreset);
     if(configs){
-     menu.Items.Add("恢复已删除配置…",null,(s,v)=>Run(RecoverProfile));
+     Entry(menu,"恢复已删除配置…",RecoverProfile);
      menu.Items.Add(new ToolStripSeparator());
-     var del=menu.Items.Add(selected.key=="active"?"删除当前配置并重置…":"删除"+selected.kind+"…",null,(s,v)=>Run(DeleteProfile));
+     var del=Entry(menu,selected.key=="active"?"删除当前配置并重置…":"删除"+selected.kind+"…",DeleteProfile);
      del.Enabled=selected.key!="active"||profiles.ContainsKey(current);
     }else{
-     menu.Items.Add("查看模型文件",null,(s,v)=>Run(()=>{Require();Process.Start(Path.GetDirectoryName(current));}));
+     Entry(menu,"查看模型文件",()=>{Require();Process.Start(Path.GetDirectoryName(current));});
      menu.Items.Add(new ToolStripSeparator());
-     menu.Items.Add("卸载模型（释放内存和显存）…",null,(s,v)=>Run(Unload));
-     menu.Items.Add("删除模型文件…",null,(s,v)=>Run(DeleteFiles));
+     Entry(menu,"卸载模型（释放内存和显存）…",Unload);
+     Entry(menu,"删除模型文件…",DeleteFiles);
     }
     menu.Items.Add(new ToolStripSeparator());
    }
-   menu.Items.Add("恢复默认布局",null,(s,v)=>ResetLayout());
+   Entry(menu,"恢复默认布局",ResetLayout);
    menu.Show(grid,e.Location);
   };
   grid.Disposed+=delegate{menu.Dispose();};
   KeyDown+=(o,e)=>{if(e.KeyCode==Keys.F2)Run(RenameItem);if(e.KeyCode==Keys.F5)Run(Reload);};
 
-  detail=Caption(bottom,"",14,9,984);detail.ForeColor=accent;detail.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
-  Caption(bottom,"上下文",14,42,55);ctx.BorderStyle=BorderStyle.None;Field(ctx,76,41,117,27);
-  var choices=new ContextMenuStrip{ShowImageMargin=false,Renderer=new DarkRenderer(),BackColor=bg,ForeColor=ink,Font=Font};
+  // 参数卡片：切换选择时标题淡入上移
+  editor.Controls.Add(head);
+  headTick=()=>{headT=Ease(headT,1);head.Invalidate();return headT<1;};
+  head.Paint+=(o,e)=>{
+   var g=e.Graphics;int x=0,dy=(int)((1-headT)*S(6));
+   var r=new Rectangle(0,dy,head.Width,head.Height);
+   if(headName.Length>0){
+    int w=Math.Min(TextRenderer.MeasureText(g,headName,bold,new Size(4000,100),Flat).Width+2,head.Width*2/3);
+    TextRenderer.DrawText(g,headName,bold,new Rectangle(0,dy,w,head.Height),Mix(card,ink,headT),Flat);x=w+S(12);
+   }
+   TextRenderer.DrawText(g,headPath,Font,new Rectangle(x,dy,Math.Max(0,head.Width-x),head.Height),Mix(card,sub,headT),Flat&~TextFormatFlags.EndEllipsis|TextFormatFlags.PathEllipsis);
+  };
+  Caption(editor,"上下文",16,42,76);
+  ctxBox=Field(editor,ctx,96,41,128,30,1);
+  var choices=Popup();
   foreach(int n in new[]{4096,8192,16384,32768,65536,131072,262144})
-   choices.Items.Add(n/1024+"K      "+n,null,(o,e)=>ctx.Text=n.ToString());
-  ctx.Width-=S(18);ctx.Top=S(5);
-  Action drop=()=>choices.Show(ctx.Parent,new Point(0,ctx.Parent.Height));
-  var arrow=B(ctx.Parent,"⌄",91,0,25,drop);arrow.Height=S(24);arrow.ForeColor=accent;
-  ctx.KeyDown+=(o,e)=>{if(e.KeyCode==Keys.Down||e.KeyCode==Keys.F4){e.SuppressKeyPress=true;drop();}};
+   Entry(choices,n/1024+"K",()=>ctx.Text=n.ToString()).ShortcutKeyDisplayString=n.ToString();
+  ctxBox.drop=()=>choices.Show(ctxBox,new Point(0,ctxBox.Height+S(4)));
+  ctx.KeyDown+=(o,e)=>{if(e.KeyCode==Keys.Down||e.KeyCode==Keys.F4){e.SuppressKeyPress=true;ctxBox.drop();}};
   ctx.Disposed+=delegate{choices.Dispose();};
-  gpu.Maximum=experts.Maximum=999;gpu.BorderStyle=experts.BorderStyle=BorderStyle.None;
-  Caption(bottom,"GPU 层数",219,42,74);Field(gpu,296,41,72,27);
-  Caption(bottom,"CPU 专家层数",395,42,105);Field(experts,504,41,76,27);
-  var save=(FlatButton)B(bottom,"保存为当前配置",612,40,150,()=>{Require();SaveProfile();},true);save.icon="\uE74E";save.Height=S(29);
-  var saveas=(FlatButton)B(bottom,"另存为…",771,40,102,NewPreset);saveas.icon="\uE792";saveas.Height=S(29);saveas.mode=1;
-  Caption(bottom,"附加参数",14,83,67);
-  extra.Multiline=true;extra.ScrollBars=ScrollBars.Vertical;extra.BorderStyle=BorderStyle.None;Field(extra,86,80,915,46,true);
-  logLabel=Caption(bottom,"信息",14,138,63);logLabel.ForeColor=accent;
-  At(bottom,events,91,138,906,62);events.Anchor=AnchorStyles.Left|AnchorStyles.Top|AnchorStyles.Right;events.Multiline=true;events.ReadOnly=true;events.ScrollBars=ScrollBars.Vertical;events.BorderStyle=BorderStyle.None;events.BackColor=bg;events.ForeColor=ink;Theme(events);
-  Caption(foot,"●   127.0.0.1:8080",14,2,155).ForeColor=accent;
-  state=Caption(foot,"正在检查服务…",174,2,825);state.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+  gpuLabel=Caption(editor,"GPU 层数",0,42,64);At(editor,gpu,0,41,84,30);
+  expertsLabel=Caption(editor,"CPU 专家层数",0,42,92);At(editor,experts,0,41,84,30);
+  save=Btn(editor,"保存为当前配置","\uE74E",2,()=>{Require();SaveProfile();});
+  saveAs=Btn(editor,"另存为…","\uE792",1,NewPreset);
+  extraLabel=Caption(editor,"附加参数",16,84,76);
+  extra.Multiline=true;extra.ScrollBars=ScrollBars.Vertical;extraBox=Field(editor,extra,96,82,600,44);
+
+  // 信息卡片
+  logLabel=Caption(logCard,"信息",16,6,120);logLabel.ForeColor=ink;logLabel.Font=bold;
+  clear=Btn(logCard,"清除","\uE74D",0,()=>events.Clear());
+  events.Multiline=true;events.ReadOnly=true;events.ScrollBars=ScrollBars.Vertical;events.BorderStyle=BorderStyle.None;
+  events.BackColor=card;events.ForeColor=sub;logCard.Controls.Add(events);Theme(events);
+
+  // 状态栏：加载中时状态点呈脉冲
+  foot.Paint+=(o,e)=>{
+   var c=light==2?green:light==1?amber:light==3?danger:faint;
+   Dot(e.Graphics,S(22),foot.Height/2f,c,chrome,light==1);
+  };
+  pulseTick=()=>{
+   foot.Invalidate(new Rectangle(0,0,S(40),foot.Height));
+   if(running!=null&&!configs)foreach(DataGridViewRow row in grid.Rows){var a=row.Tag as Item;if(a!=null&&SamePath(a.path,running)&&row.Displayed)grid.InvalidateCell(0,row.Index);}
+   return light==1;
+  };
+  state=At(foot,new Label{Text="正在检查服务…",TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,ForeColor=ink,BackColor=chrome},38,0,600,30);
+  api=At(foot,new Label{Text="API   "+Url+"/v1",TextAlign=ContentAlignment.MiddleRight,ForeColor=sub,BackColor=chrome},0,0,240,30);
   state.TextChanged+=delegate{Note(state.Text);};
   info=new Label();info.TextChanged+=delegate{Note(info.Text);};
   if(File.Exists(Meta))names=new Dictionary<string,string>(json.Deserialize<Dictionary<string,string>>(File.ReadAllText(Meta)),StringComparer.OrdinalIgnoreCase);
   InitSizes();LoadDatabase();Reload();Note("双击模型查看配置。选择配置后可预览参数，保存或启动时才会应用。");
-  Shown+=delegate{Poll();timer.Start();};timer.Interval=4000;timer.Tick+=delegate{Poll();};
+  // 窗口淡入
+  Opacity=0;
+  Shown+=delegate{Arrange();Poll();timer.Start();Animate(()=>{if(IsDisposed)return false;Opacity=Math.Min(1,Opacity+0.1);return Opacity<1;});};
+  timer.Interval=4000;timer.Tick+=delegate{Poll();};
+ }
+ void Hover(int row){
+  if(row==hoverRow)return;
+  if(hoverRow>=0){fadeRow=hoverRow;fadeT=hoverT;}
+  hoverRow=row;hoverT=0;Animate(hoverTick);
+ }
+ static void TagColors(string kind,out Color fill,out Color fore){
+  switch(kind){
+   case "当前":fill=Color.FromArgb(50,67,76);fore=accentHot;break;
+   case "预设":fill=Color.FromArgb(44,64,52);fore=Color.FromArgb(150,206,168);break;
+   case "分片":fill=Color.FromArgb(60,54,76);fore=Color.FromArgb(196,178,232);break;
+   default:fill=Color.FromArgb(54,54,54);fore=Color.FromArgb(186,186,186);break;
+  }
+ }
+ // 每个单元格绘制它所在那一段的行背景：悬停圆角块和滑动中的选中块都按整行计算，再裁剪到单元格
+ void PaintBack(Graphics g,Rectangle cell,int index){
+  using(var b=new SolidBrush(card))g.FillRectangle(b,cell);
+  int rh=grid.RowTemplate.Height,first=grid.FirstDisplayedScrollingRowIndex;
+  if(first<0)first=0;
+  float left=0.5f-grid.HorizontalScrollingOffset,width=0;
+  foreach(DataGridViewColumn c in grid.Columns)if(c.Visible)width+=c.Width;
+  width-=1;
+  float top=grid.ColumnHeadersHeight+(index-first)*rh;
+  var clip=g.Clip;g.SetClip(cell,CombineMode.Intersect);
+  float t=index==hoverRow?hoverT:index==fadeRow?fadeT:0;
+  if(t>0)Shape(g,new RectangleF(left,top+S(2)+0.5f,width,rh-S(4)-1),S(12),Mix(card,rowHot,t),Color.Empty);
+  if(grid.CurrentRow!=null){
+   var sel=new RectangleF(left,grid.ColumnHeadersHeight+(selPos-first)*rh+S(2)+0.5f,width,rh-S(4)-1);
+   if(sel.IntersectsWith(cell)){
+    Shape(g,sel,S(12),select,Color.Empty);
+    Shape(g,new RectangleF(sel.X+S(5),sel.Y+S(8),S(3),sel.Height-S(16)),S(3),accent,Color.Empty);
+   }
+  }
+  g.Clip=clip;
+ }
+ void PaintCell(object o,DataGridViewCellPaintingEventArgs e){
+  if(e.ColumnIndex<0)return;
+  var g=e.Graphics;var r=e.CellBounds;int col=e.ColumnIndex;
+  var align=col==0||col==3||col==4||col==5?TextFormatFlags.HorizontalCenter:col==7&&!configs?TextFormatFlags.Right:TextFormatFlags.Left;
+  int pad=align==TextFormatFlags.HorizontalCenter?S(4):S(12);
+  if(e.RowIndex<0){
+   using(var b=new SolidBrush(card))g.FillRectangle(b,r);
+   using(var pen=new Pen(rowLine))g.DrawLine(pen,r.Left,r.Bottom-1,r.Right,r.Bottom-1);
+   TextRenderer.DrawText(g,Convert.ToString(e.Value),Font,new Rectangle(r.X+pad,r.Y,r.Width-pad*2,r.Height-1),sub,Flat|align);
+   e.Handled=true;return;
+  }
+  int rh=grid.RowTemplate.Height;
+  PaintBack(g,r,e.RowIndex);
+  var text=new Rectangle(r.X+pad,r.Y,r.Width-pad*2,rh);
+  var a=grid.Rows[e.RowIndex].Tag as Item;
+  string value=Convert.ToString(e.Value);
+  bool live=!configs&&a!=null&&running!=null&&SamePath(a.path,running);
+  if(col==0&&live){
+   bool sel=e.RowIndex==(grid.CurrentRow==null?-1:grid.CurrentRow.Index);
+   Dot(g,r.X+r.Width/2f+S(3),r.Y+rh/2f,light==2?green:amber,sel?select:card,light==1);
+  }else if(col==1&&value.Length>0){
+   Color fill,fore;TagColors(value,out fill,out fore);
+   int w=TextRenderer.MeasureText(g,value,Font,new Size(400,100),Flat).Width+S(16),h=S(22);
+   var pill=new Rectangle(r.X+S(8),r.Y+(rh-h)/2,Math.Min(w,r.Width-S(12)),h);
+   Shape(g,pill,h,fill,Color.Empty);
+   TextRenderer.DrawText(g,value,Font,pill,fore,Flat|TextFormatFlags.HorizontalCenter);
+  }else{
+   var c=col==0||col>=6?sub:ink;
+   if(col==2&&live)c=light==2?green:amber;
+   TextRenderer.DrawText(g,value,col==2&&live?bold:Font,text,c,Flat|align);
+  }
+  e.Handled=true;
  }
 
  class Sizes {
-  public int Lower=210,Log=62;
+  public int Lower=270,Log=104;
   public int[] Models=new int[8],Configs=new int[8];
  }
  Sizes sizes=new Sizes();
@@ -242,6 +587,7 @@ class Manager : Form {
  Label logLabel;
  bool sizing,layoutChanged;
  int[] Widths{get{return configs?sizes.Configs:sizes.Models;}}
+ int[] Initial{get{return new[]{46,74,300,76,76,88,100,configs?166:104};}}
  static int Clamp(int v,int min,int max){return Math.Max(min,Math.Min(v,max));}
  void PersistSizes(){
   try{
@@ -249,24 +595,37 @@ class Manager : Form {
    if(File.Exists(LayoutFile))File.Replace(LayoutFile+".tmp",LayoutFile,null);else File.Move(LayoutFile+".tmp",LayoutFile);
   }catch(Exception e){Note("布局未保存："+e.Message);}
  }
+ // 下方区域：参数卡片、信息卡片，卡片间的空隙可拖动调整
+ int MaxLower{get{return ClientSize.Height-bar.Height-filters.Height-foot.Height-S(150);}}
  void Arrange(){
-  if(sizing||WindowState==FormWindowState.Minimized||ClientSize.Height<S(350))return;
+  if(sizing||WindowState==FormWindowState.Minimized||ClientSize.Height<S(400))return;
   sizing=true;bottom.SuspendLayout();
   try{
-   int max=ClientSize.Height-bar.Height-filters.Height-foot.Height-S(110);
-   int height=Clamp(S(sizes.Lower),S(166),max);
-   bottom.Height=height;
-   int logH=Clamp(S(sizes.Log),S(32),height-S(134));
-   int y=height-logH-S(10);
-   topGrip.SetBounds(0,0,bottom.Width,S(8));
-   logGrip.SetBounds(0,y-S(11),bottom.Width,S(7));
-   events.SetBounds(S(91),y,bottom.Width-S(110),logH);
-   logLabel.Top=y;
-   var box=extra.Parent;
-   box.Height=logGrip.Top-S(3)-box.Top;
-   extra.Height=box.Height-S(6);
+   int height=Clamp(S(sizes.Lower),S(224),MaxLower);
+   bottom.Height=height;int w=bottom.Width;
+   int logH=Clamp(S(sizes.Log),S(70),height-S(154));
+   int edH=height-logH-S(30);
+   topGrip.SetBounds(S(12),0,w-S(24),S(10));
+   editor.SetBounds(S(12),S(10),w-S(24),edH);
+   logGrip.SetBounds(S(12),S(10)+edH,w-S(24),S(10));
+   logCard.SetBounds(S(12),S(20)+edH,w-S(24),logH);
+   int cw=editor.Width;
+   head.SetBounds(S(16),S(12),cw-S(32),S(24));
+   int x=ctxBox.Right+S(20);
+   foreach(var pair in new[]{Tuple.Create(gpuLabel,(Control)gpu),Tuple.Create(expertsLabel,(Control)experts)}){
+    pair.Item1.SetBounds(x,S(42),TextRenderer.MeasureText(pair.Item1.Text,Font).Width+S(4),S(28));x=pair.Item1.Right+S(6);
+    pair.Item2.Left=x;x=pair.Item2.Right+S(20);
+   }
+   saveAs.SetBounds(cw-S(16)-saveAs.Need(),S(41),saveAs.Need(),S(30));
+   save.SetBounds(saveAs.Left-S(8)-save.Need(),S(41),save.Need(),S(30));
+   extraBox.SetBounds(S(96),S(82),cw-S(112),Math.Max(S(30),edH-S(82)-S(14)));
+   int lw=logCard.Width;
+   clear.SetBounds(lw-S(10)-clear.Need(),S(4),clear.Need(),S(32));
+   events.SetBounds(S(16),S(38),lw-S(24),Math.Max(0,logH-S(46)));
+   api.SetBounds(foot.Width-S(14)-api.PreferredWidth,0,api.PreferredWidth,foot.Height);
+   state.SetBounds(S(38),0,Math.Max(0,api.Left-S(50)),foot.Height);
   }finally{bottom.ResumeLayout();sizing=false;}
-  FitName();
+  LayoutFilters();FitName();
  }
  void FitName(){
   if(sizing||rendering||grid.Columns.Count!=8||Widths[2]!=0)return;
@@ -281,35 +640,39 @@ class Manager : Form {
   sizes=new Sizes();Arrange();SetWidths();PersistSizes();Note("已恢复默认分区和列宽。");
  }
  void SetWidths(){
-  int[] initial={33,57,310,74,67,86,83,configs?165:92};
+  int[] initial=Initial;
   sizing=true;
   try{for(int i=0;i<8;i++)grid.Columns[i].Width=S(Widths[i]==0?initial[i]:Clamp(Widths[i],30,2500));}
   finally{sizing=false;}
   FitName();
  }
  void AddGrip(Panel grip,bool log){
-  bottom.Controls.Add(grip);grip.BringToFront();grip.Cursor=Cursors.HSplit;
-  grip.BackColor=Color.FromArgb(63,63,63);
-  grip.Paint+=(o,e)=>{using(var pen=new Pen(grip.Capture?Color.White:accent,S(2)))e.Graphics.DrawLine(pen,grip.Width/2-S(20),grip.Height/2,grip.Width/2+S(20),grip.Height/2);};
-  grip.MouseEnter+=delegate{grip.BackColor=Color.FromArgb(70,91,99);};
-  grip.MouseLeave+=delegate{grip.BackColor=Color.FromArgb(63,63,63);};
-  bool dragging=false;int start=0,origin=0;
+  bottom.Controls.Add(grip);grip.BringToFront();grip.Cursor=Cursors.HSplit;grip.BackColor=chrome;
+  bool hot=false,dragging=false;int start=0,origin=0;float glow=0;
+  Func<bool> tick=()=>{float t=hot||dragging?1:0;glow=Ease(glow,t);grip.Invalidate();return glow!=t;};
+  grip.Paint+=(o,e)=>{
+   if(glow<=0)return;
+   float w=S(48)*(0.5f+glow/2);
+   Shape(e.Graphics,new RectangleF(grip.Width/2f-w/2,grip.Height/2f-S(2),w,S(4)),S(4),Mix(chrome,dragging?Color.White:accent,glow),Color.Empty);
+  };
+  grip.MouseEnter+=delegate{hot=true;Animate(tick);};
+  grip.MouseLeave+=delegate{hot=false;Animate(tick);};
   grip.MouseDown+=(o,e)=>{
    if(e.Button!=MouseButtons.Left)return;
    if(e.Clicks==2){ResetLayout();return;}
-   start=Cursor.Position.Y;origin=log?events.Height:bottom.Height;dragging=true;grip.Capture=true;
+   start=Cursor.Position.Y;origin=log?logCard.Height:bottom.Height;dragging=true;grip.Capture=true;Animate(tick);
   };
   grip.MouseMove+=delegate{
    if(!dragging||!grip.Capture)return;
    int value=origin+start-Cursor.Position.Y;
-   if(log)sizes.Log=(int)Math.Round(Clamp(value,S(32),bottom.Height-S(134))/scale);
-   else sizes.Lower=(int)Math.Round(Clamp(value,events.Height+S(134),ClientSize.Height-bar.Height-filters.Height-foot.Height-S(110))/scale);
+   if(log)sizes.Log=(int)Math.Round(Clamp(value,S(70),bottom.Height-S(154))/scale);
+   else sizes.Lower=(int)Math.Round(Clamp(value,logCard.Height+S(154),MaxLower)/scale);
    Arrange();
   };
-  grip.MouseCaptureChanged+=delegate{if(dragging&&!grip.Capture){dragging=false;PersistSizes();grip.Invalidate();}};
+  grip.MouseCaptureChanged+=delegate{if(dragging&&!grip.Capture){dragging=false;PersistSizes();Animate(tick);}};
   grip.MouseUp+=delegate{grip.Capture=false;};
-  var menu=new ContextMenuStrip{ShowImageMargin=false,Renderer=new DarkRenderer(),BackColor=bg,ForeColor=ink,Font=Font};
-  menu.Items.Add("恢复默认布局",null,(o,e)=>ResetLayout());grip.ContextMenuStrip=menu;
+  var menu=Popup();
+  Entry(menu,"恢复默认布局",ResetLayout);grip.ContextMenuStrip=menu;
  }
  void InitSizes(){
   if(File.Exists(LayoutFile)){
@@ -320,6 +683,7 @@ class Manager : Form {
   }
   AddGrip(topGrip,false);AddGrip(logGrip,true);
   ClientSizeChanged+=delegate{Arrange();};
+  bottom.Resize+=delegate{Arrange();};
   grid.AllowUserToResizeColumns=true;
   grid.ColumnWidthChanged+=(o,e)=>{
    if(sizing||rendering||grid.Columns.Count!=8||e.Column.Index<0)return;
@@ -486,29 +850,56 @@ class Manager : Form {
    }
   }
   if(skipped>0)Note("跳过无法读取的备份 "+skipped+" 个");
-  libraryTab.BackColor=configs?dark:bg;configTab.BackColor=configs?bg:dark;
-  libraryTab.ForeColor=configs?ink:accent;configTab.ForeColor=configs?accent:ink;
+  libraryTab.on=!configs;configTab.on=configs;libraryTab.Invalidate();configTab.Invalidate();Indicator(false);
   if(!all.Any(a=>a.group==group))group="全部";
   Groups();DrawRows();
  }
+ // 分组不变时复用标签，选中状态以渐变切换
  void Groups(){
-  while(chips.Controls.Count>0)chips.Controls[0].Dispose();
-  foreach(string g in new[]{"全部"}.Concat(all.Select(a=>a.group).Distinct())){
-   var b=B(chips,g,0,0,Math.Max(46,(int)(TextRenderer.MeasureText(g,Font).Width/scale)+15),()=>{group=g;Groups();DrawRows();},g==group);
-   ((FlatButton)b).mode=1;b.Height=S(31);b.Margin=new Padding(S(2),S(5),S(2),0);
-   if(group==g){b.BackColor=Color.FromArgb(50,57,60);b.ForeColor=accent;}
+  var list=new[]{"全部"}.Concat(all.Select(a=>a.group).Distinct()).ToList();
+  if(!chips.Select(c=>c.Text).SequenceEqual(list)){
+   foreach(var c in chips)c.Dispose();
+   chips.Clear();
+   foreach(string g in list){string name=g;var b=Btn(filters,g,"",3,()=>{group=name;Groups();DrawRows();});chips.Add(b);}
+   foreach(var c in chips){c.on=c.Text==group;c.Snap();}
   }
-  chips.Width=Math.Min(S(370),chips.Controls.Cast<Control>().Sum(c=>c.Width+c.Margin.Horizontal)+S(4));
-  int pos=chips.Right+S(8);
-  foreach(Control c in filters.Controls)if(c is FlatButton){c.Left=pos;pos+=c.Width+S(7);}
-  search.Left=pos+S(13);search.Width=Math.Min(S(378),filters.Width-search.Left-S(16));filters.Invalidate();
+  foreach(var c in chips){
+   c.badge=(c.Text=="全部"?all.Count:all.Count(a=>a.group==c.Text)).ToString();
+   c.on=c.Text==group;c.Invalidate();
+  }
+  LayoutFilters();
+ }
+ void LayoutFilters(){
+  if(chips.Count==0)return;
+  int h=S(30),top=(filters.Height-h)/2,gap=S(6);
+  var box=search.Parent;box.SetBounds(filters.Width-S(12)-S(250),top,S(250),h);
+  int room=box.Left-S(24)-add.Need()-ren.Need()-S(8)-S(12);
+  foreach(var c in chips){c.Width=c.Need();c.Height=h;c.Top=top;}
+  folded.Clear();more.on=false;more.Text="更多";more.badge="";
+  int x=S(12);
+  if(chips.Sum(c=>c.Width+gap)>room){
+   int keep=room-more.Need()-gap;
+   foreach(var c in chips){
+    if(folded.Count==0&&x+c.Width<=keep){c.Left=x;x+=c.Width+gap;c.Visible=true;}
+    else{folded.Add(c);c.Visible=false;}
+   }
+   var pick=folded.FirstOrDefault(c=>c.on);
+   if(pick!=null){more.Text=pick.Text;more.badge=pick.badge;more.on=true;}
+   more.SetBounds(x,top,more.Need(),h);more.Visible=true;more.Invalidate();x+=more.Width+gap;
+  }else{
+   more.Visible=false;
+   foreach(var c in chips){c.Left=x;x+=c.Width+gap;c.Visible=true;}
+  }
+  x+=S(10)-gap;
+  add.SetBounds(x,top,add.Need(),h);
+  ren.SetBounds(add.Right+S(8),top,ren.Need(),h);
  }
  void DrawRows(){
-  rendering=true;grid.SuspendLayout();
+  rendering=true;grid.SuspendLayout();hoverRow=fadeRow=-1;
   try{
    grid.Rows.Clear();grid.Columns.Clear();
    string[] cols=configs?new[]{"#","类型","配置名称","上下文","GPU 层","CPU 专家","命名","保存时间"}:new[]{"#","类型","模型名称","上下文","GPU 层","CPU 专家","分组","大小"};
-   int[] widths={33,57,310,74,67,86,83,configs?165:92};
+   int[] widths=Initial;
    for(int i=0;i<cols.Length;i++){
     var c=new DataGridViewTextBoxColumn{HeaderText=cols[i],Width=S(widths[i]),SortMode=DataGridViewColumnSortMode.NotSortable};
     c.MinimumWidth=S(30);grid.Columns.Add(c);
@@ -523,21 +914,32 @@ class Manager : Form {
    }
    if(grid.Rows.Count>0)grid.CurrentCell=grid.Rows[focus].Cells[2];
   }finally{grid.ResumeLayout();rendering=false;}
-  SetWidths();SelectRow();
+  selPos=grid.CurrentRow==null?0:grid.CurrentRow.Index;
+  SetWidths();SelectRow();grid.Invalidate();
  }
  void SelectRow(){
   var row=selected;
-  if(row==null){detail.Text="没有符合条件的记录";ctx.Clear();extra.Clear();gpu.Value=experts.Value=0;return;}
-  current=row.path;picked=row.key;Preview(row.profile);
-  detail.Text=configs?LabelFor(current)+"     /     "+row.name:current;
+  string name,path;
+  if(row==null){name="没有符合条件的记录";path="";ctx.Clear();extra.Clear();gpu.Value=experts.Value=0;}
+  else{
+   current=row.path;picked=row.key;Preview(row.profile);
+   if(configs){name=LabelFor(current);path=row.kind+"  ·  "+row.name;}
+   else{name=row.name;path=current;}
+  }
+  if(name!=headName||path!=headPath){headName=name;headPath=path;headT=0;Animate(headTick);}
+  head.Invalidate();
  }
 
  string Prompt(string heading,string value,string fallback){
-  using(var d=new Form{Text=heading,ClientSize=new Size(S(580),S(174)),BackColor=bg,ForeColor=ink,Font=Font,StartPosition=FormStartPosition.CenterParent,FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}){
-   d.HandleCreated+=delegate{TitleBar(d);};Caption(d,"留空使用自动名称    /    "+fallback,16,12,548);
-   var t=At(d,new TextBox{Text=value,MaxLength=120},18,52,542,30);Style(t);
-   var cancel=B(d,"取消",356,111,94,()=>{d.DialogResult=DialogResult.Cancel;});
-   var ok=B(d,"确定",462,111,98,()=>{d.DialogResult=DialogResult.OK;},true);
+  using(var d=new Form{Text=heading,ClientSize=new Size(S(520),S(172)),BackColor=chrome,ForeColor=ink,Font=Font,StartPosition=FormStartPosition.CenterParent,FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false}){
+   d.HandleCreated+=delegate{TitleBar(d);};
+   var panel=At(d,new Card(),12,8,496,100);
+   Caption(panel,"名称",14,6,460);
+   var t=new TextBox{Text=value,MaxLength=120};Field(panel,t,14,36,468,32);
+   Caption(panel,"留空则使用自动名称：  "+fallback,14,70,468).ForeColor=faint;
+   var ok=Btn(d,"确定","",2,null);ok.DialogResult=DialogResult.OK;
+   var cancel=Btn(d,"取消","",1,null);cancel.DialogResult=DialogResult.Cancel;
+   ok.SetBounds(S(508)-S(92),S(124),S(92),S(32));cancel.SetBounds(ok.Left-S(8)-S(84),S(124),S(84),S(32));
    d.AcceptButton=ok;d.CancelButton=cancel;
    return d.ShowDialog(this)==DialogResult.OK?t.Text.Trim():null;
   }
@@ -636,15 +1038,25 @@ class Manager : Form {
   }return null;
  }
  static bool Occupied(){return IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(e=>e.Port==8080);}
- static string Status(){
-  Running r=Instance();if(r==null)return Occupied()?"端口 8080 被其他服务占用":"服务已停止";
-  string s="加载中";try{var req=WebRequest.Create(Url+"/health");req.Proxy=null;req.Timeout=1200;using(var resp=req.GetResponse())s="已就绪";}catch(WebException){}
-  return s+"  ·  "+r.context+" tokens  ·  "+title(r.model);
+ // light：0 已停止，1 加载中，2 已就绪，3 端口冲突或出错
+ class Probe {public string text,model;public int light;}
+ static Probe Check(){
+  var p=new Probe();Running r=Instance();
+  if(r==null){p.light=Occupied()?3:0;p.text=p.light==3?"端口 8080 被其他服务占用":"服务已停止";return p;}
+  p.model=r.model;p.light=1;
+  string s="加载中";try{var req=WebRequest.Create(Url+"/health");req.Proxy=null;req.Timeout=1200;using(var resp=req.GetResponse()){s="已就绪";p.light=2;}}catch(WebException){}
+  p.text=s+"  ·  "+r.context+" tokens  ·  "+title(r.model);return p;
  }
+ static string Status(){return Check().text;}
  async void Poll(){
   if(busy)return;busy=true;
-  try{string s=await Task.Run(()=>Status());if(!IsDisposed)state.Text=s;}
-  catch(Exception e){if(!IsDisposed)state.Text=e.Message;}finally{busy=false;}
+  try{var p=await Task.Run(()=>Check());if(!IsDisposed){Light(p.light,p.model);state.Text=p.text;}}
+  catch(Exception e){if(!IsDisposed){Light(3,null);state.Text=e.Message;}}finally{busy=false;}
+ }
+ void Light(int value,string model){
+  if(value==light&&model==running)return;
+  light=value;running=model;foot.Invalidate();grid.Invalidate();
+  if(light==1)Animate(pulseTick);
  }
  bool Halt(string expected=null){
   Running r=Instance();if(expected!=null&&!Matches(r,expected))throw new Exception("运行的模型已变化，操作已取消。");
